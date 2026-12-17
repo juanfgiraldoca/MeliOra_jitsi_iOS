@@ -1,0 +1,4 @@
+# Deliberate archives use Git LFS when it is installed and approved.
+/distribution/final/*.tar.gz filter=lfs diff=lfs merge=lfs -text
+/distribution/history/*.tar.gz filter=lfs diff=lfs merge=lfs -text
+/dependency_snapshots/*.tar.gz filter=lfs diff=lfs merge=lfs -text

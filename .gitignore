@@ -1,0 +1,25 @@
+# Generated dependencies and build output in the copied source tree
+/jitsi/node_modules/
+/jitsi/ios/Pods/
+/jitsi/ios/build/
+/jitsi/android/build/
+/jitsi/**/DerivedData/
+/jitsi/**/xcuserdata/
+/jitsi/**/*.xcuserstate
+/jitsi/**/*.jsbundle
+/jitsi/ios/app/Frameworks/BFL_SDK.framework/
+**/.DS_Store
+
+# Local secrets and signing material
+**/.env
+**/.env.*
+**/.xcode.env.local
+**/*.p8
+**/*.p12
+**/*.mobileprovision
+**/*.provisionprofile
+**/GoogleService-Info.plist
+**/dropbox.key
+
+# Rehydrated binary artifacts; deliberate tar.gz files are NOT ignored.
+/packaging/LocalPackage/Artifacts/

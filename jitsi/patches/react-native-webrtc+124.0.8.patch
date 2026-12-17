@@ -1,0 +1,1527 @@
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCMediaStream.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCMediaStream.m
+index d2078d2..e24c304 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCMediaStream.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCMediaStream.m
+@@ -1,8 +1,18 @@
+ #import <objc/runtime.h>
+ 
++#import <CoreImage/CoreImage.h>
++#import <CoreVideo/CoreVideo.h>
++#import <ImageIO/ImageIO.h>
++#import <React/RCTLog.h>
++#import <UIKit/UIKit.h>
+ #import <WebRTC/RTCCameraVideoCapturer.h>
++#import <WebRTC/RTCCVPixelBuffer.h>
+ #import <WebRTC/RTCMediaConstraints.h>
+ #import <WebRTC/RTCMediaStreamTrack.h>
++#import <WebRTC/RTCRtpSender.h>
++#import <WebRTC/RTCVideoCapturer.h>
++#import <WebRTC/RTCVideoFrame.h>
++#import <WebRTC/RTCVideoSource.h>
+ #import <WebRTC/RTCVideoTrack.h>
+ 
+ #import "RTCMediaStreamTrack+React.h"
+@@ -11,12 +21,1184 @@
+ #import "WebRTCModuleOptions.h"
+ 
+ #import "ProcessorProvider.h"
++#import "VideoEffectProcessor.h"
+ #import "ScreenCaptureController.h"
+ #import "ScreenCapturer.h"
+ #import "TrackCapturerEventsEmitter.h"
+ #import "VideoCaptureController.h"
+ 
++static NSString *const MeliOraSyntheticVideoErrorDomain = @"org.jitsi.react-native-webrtc.synthetic-video";
++static const int MeliOraSyntheticVideoWidth = 640;
++static const int MeliOraSyntheticVideoHeight = 480;
++static const int MeliOraSyntheticVideoFPS = 15;
++static const NSTimeInterval MeliOraBFLFrameTimeout = 5.0;
++
++NSNotificationName const MeliOraExperimentalBFLVideoDidFailNotification =
++    @"MeliOraExperimentalBFLVideoDidFailNotification";
++
++typedef NS_ENUM(NSInteger, MeliOraSyntheticVideoState) {
++    MeliOraSyntheticVideoStateIPhone = 0,
++    MeliOraSyntheticVideoStateSwitching,
++    MeliOraSyntheticVideoStateSynthetic,
++    MeliOraSyntheticVideoStateBFL,
++    MeliOraSyntheticVideoStateBFLStalled
++};
++
++static char MeliOraPhysicalFrameGateKey;
++static char MeliOraVideoEffectProcessorKey;
++
++// Only physical-camera frames traverse this gate. Synthetic frames still feed the
++// same RTCVideoSource directly, after the physical path has closed and drained.
++@interface MeliOraPhysicalFrameGate : NSObject <RTCVideoCapturerDelegate>
++
++- (instancetype)initWithVideoSource:(RTCVideoSource *)videoSource callbackQueue:(dispatch_queue_t)queue;
++- (void)closeAndDrain:(nullable dispatch_block_t)completion;
++- (BOOL)open;
++
++@end
++
++@interface MeliOraPhysicalFrameGate ()
++
++@property(nonatomic, strong) RTCVideoSource *videoSource;
++@property(nonatomic, strong) dispatch_queue_t callbackQueue;
++@property(nonatomic, strong) NSLock *lock;
++@property(nonatomic, strong) NSMutableArray<dispatch_block_t> *drainCallbacks;
++@property(nonatomic, assign) NSUInteger deliveriesInProgress;
++@property(nonatomic, assign) BOOL acceptingFrames;
++
++@end
++
++@implementation MeliOraPhysicalFrameGate
++
++- (instancetype)initWithVideoSource:(RTCVideoSource *)videoSource callbackQueue:(dispatch_queue_t)queue {
++    self = [super init];
++    if (self) {
++        _videoSource = videoSource;
++        _callbackQueue = queue;
++        _lock = [[NSLock alloc] init];
++        _drainCallbacks = [NSMutableArray array];
++        _acceptingFrames = YES;
++    }
++    return self;
++}
++
++- (void)capturer:(RTCVideoCapturer *)capturer didCaptureVideoFrame:(RTCVideoFrame *)frame {
++    [self.lock lock];
++    if (!self.acceptingFrames) {
++        [self.lock unlock];
++        return;
++    }
++    self.deliveriesInProgress += 1;
++    RTCVideoSource *source = self.videoSource;
++    [self.lock unlock];
++
++    @try {
++        [source capturer:capturer didCaptureVideoFrame:frame];
++    } @finally {
++        [self.lock lock];
++        self.deliveriesInProgress -= 1;
++        NSArray<dispatch_block_t> *callbacks = nil;
++        if (!self.acceptingFrames && self.deliveriesInProgress == 0) {
++            callbacks = [self.drainCallbacks copy];
++            [self.drainCallbacks removeAllObjects];
++        }
++        [self.lock unlock];
++        for (dispatch_block_t callback in callbacks) {
++            dispatch_async(self.callbackQueue, callback);
++        }
++    }
++}
++
++- (void)closeAndDrain:(dispatch_block_t)completion {
++    [self.lock lock];
++    self.acceptingFrames = NO;
++    BOOL drained = self.deliveriesInProgress == 0;
++    if (completion && !drained) {
++        [self.drainCallbacks addObject:[completion copy]];
++    }
++    [self.lock unlock];
++    if (completion && drained) {
++        dispatch_async(self.callbackQueue, completion);
++    }
++}
++
++- (BOOL)open {
++    [self.lock lock];
++    BOOL canOpen = self.acceptingFrames ||
++        (self.deliveriesInProgress == 0 && self.drainCallbacks.count == 0);
++    if (canOpen) {
++        self.acceptingFrames = YES;
++    }
++    [self.lock unlock];
++    return canOpen;
++}
++
++@end
++
++@interface MeliOraSyntheticFrameProducer : NSObject {
++    CVPixelBufferPoolRef _pixelBufferPool;
++}
++
++- (nullable instancetype)initWithVideoSource:(RTCVideoSource *)videoSource error:(NSError **)error;
++- (void)start;
++- (void)stopAndDrain;
++
++@end
++
++@interface MeliOraSyntheticFrameProducer ()
++
++@property(nonatomic, strong, nullable) RTCVideoSource *videoSource;
++@property(nonatomic, strong, nullable) RTCVideoCapturer *capturer;
++@property(nonatomic, strong) dispatch_queue_t frameQueue;
++@property(nonatomic, strong, nullable) dispatch_source_t frameTimer;
++@property(nonatomic, assign) BOOL running;
++@property(nonatomic, assign) NSUInteger frameIndex;
++
++@end
++
++
++@implementation MeliOraSyntheticFrameProducer
++
++- (nullable instancetype)initWithVideoSource:(RTCVideoSource *)videoSource error:(NSError **)error {
++    self = [super init];
++    if (self) {
++        NSDictionary *pixelBufferAttributes = @{
++            (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
++            (NSString *)kCVPixelBufferWidthKey : @(MeliOraSyntheticVideoWidth),
++            (NSString *)kCVPixelBufferHeightKey : @(MeliOraSyntheticVideoHeight),
++            (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
++        };
++        CVReturn result = CVPixelBufferPoolCreate(
++            kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)pixelBufferAttributes, &_pixelBufferPool);
++        if (result != kCVReturnSuccess || _pixelBufferPool == NULL) {
++            if (error) {
++                *error = [NSError errorWithDomain:MeliOraSyntheticVideoErrorDomain
++                                             code:result
++                                         userInfo:@{NSLocalizedDescriptionKey : @"Could not create the synthetic frame pool."}];
++            }
++            return nil;
++        }
++
++        self.videoSource = videoSource;
++        self.capturer = [[RTCVideoCapturer alloc] initWithDelegate:videoSource];
++        self.frameQueue = dispatch_queue_create(
++            "org.jitsi.react-native-webrtc.synthetic-video.frames", DISPATCH_QUEUE_SERIAL);
++    }
++    return self;
++}
++
++- (void)dealloc {
++    self.running = NO;
++    if (self.frameTimer) {
++        dispatch_source_cancel(self.frameTimer);
++        self.frameTimer = nil;
++    }
++    self.capturer.delegate = nil;
++    if (_pixelBufferPool != NULL) {
++        CVPixelBufferPoolRelease(_pixelBufferPool);
++        _pixelBufferPool = NULL;
++    }
++}
++
++- (void)start {
++    dispatch_sync(self.frameQueue, ^{
++        if (self.running) {
++            return;
++        }
++
++        self.running = YES;
++        dispatch_source_t timer = dispatch_source_create(
++            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.frameQueue);
++        self.frameTimer = timer;
++        uint64_t interval = NSEC_PER_SEC / MeliOraSyntheticVideoFPS;
++        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, interval, interval / 10);
++
++        __weak MeliOraSyntheticFrameProducer *weakSelf = self;
++        dispatch_source_set_event_handler(timer, ^{
++            [weakSelf emitFrame];
++        });
++        dispatch_resume(timer);
++    });
++}
++
++- (void)stopAndDrain {
++    dispatch_sync(self.frameQueue, ^{
++        self.running = NO;
++        if (self.frameTimer) {
++            dispatch_source_cancel(self.frameTimer);
++            self.frameTimer = nil;
++        }
++        self.capturer.delegate = nil;
++        self.capturer = nil;
++        self.videoSource = nil;
++    });
++}
++
++- (void)emitFrame {
++    @autoreleasepool {
++        if (!self.running || self.videoSource == nil || self.capturer == nil) {
++            return;
++        }
++
++        CVPixelBufferRef pixelBuffer = NULL;
++        CVReturn result = CVPixelBufferPoolCreatePixelBuffer(
++            kCFAllocatorDefault, _pixelBufferPool, &pixelBuffer);
++        if (result != kCVReturnSuccess || pixelBuffer == NULL) {
++            RCTLogWarn(@"[MeliOraSyntheticVideo] Could not allocate a frame: %d", result);
++            return;
++        }
++
++        CVPixelBufferLockBaseAddress(pixelBuffer, 0);
++        uint8_t *baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
++        size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
++        NSUInteger offset = (self.frameIndex * 8) % MeliOraSyntheticVideoWidth;
++
++        static const uint8_t colors[][3] = {
++            { 32, 32, 220 },
++            { 32, 190, 32 },
++            { 220, 80, 32 },
++            { 32, 190, 210 },
++            { 190, 32, 190 },
++            { 210, 210, 32 }
++        };
++
++        for (int y = 0; y < MeliOraSyntheticVideoHeight; y++) {
++            uint8_t *row = baseAddress + y * bytesPerRow;
++            for (int x = 0; x < MeliOraSyntheticVideoWidth; x++) {
++                NSUInteger shiftedX = (x + offset) % MeliOraSyntheticVideoWidth;
++                NSUInteger colorIndex = (shiftedX / 80) % 6;
++                BOOL movingMarker = shiftedX < 18 || (y >= 220 && y < 260);
++                uint8_t *pixel = row + x * 4;
++                pixel[0] = movingMarker ? 255 : colors[colorIndex][0];
++                pixel[1] = movingMarker ? 255 : colors[colorIndex][1];
++                pixel[2] = movingMarker ? 255 : colors[colorIndex][2];
++                pixel[3] = 255;
++            }
++        }
++
++        CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
++
++        RTCCVPixelBuffer *frameBuffer = [[RTCCVPixelBuffer alloc] initWithPixelBuffer:pixelBuffer];
++        CMTime hostTime = CMClockGetTime(CMClockGetHostTimeClock());
++        CMTime nanosecondTime = CMTimeConvertScale(hostTime, NSEC_PER_SEC, kCMTimeRoundingMethod_Default);
++        RTCVideoFrame *frame = [[RTCVideoFrame alloc] initWithBuffer:frameBuffer
++                                                           rotation:RTCVideoRotation_0
++                                                        timeStampNs:nanosecondTime.value];
++        [self.videoSource capturer:self.capturer didCaptureVideoFrame:frame];
++        CVPixelBufferRelease(pixelBuffer);
++        self.frameIndex++;
++    }
++}
++
++@end
++
++
++// The BFL callback may arrive on any queue. Its only per-frame work here is
++// replacing one retained image; conversion happens on the producer's queue.
++@interface MeliOraBFLFrameInbox : NSObject
++
++- (void)offerImage:(UIImage *)image;
++- (nullable UIImage *)takeLatestImage;
++- (BOOL)hasFrameNewerThan:(NSTimeInterval)age;
++
++@end
++
++@interface MeliOraBFLFrameInbox ()
++
++@property(nonatomic, strong) NSLock *lock;
++@property(nonatomic, strong, nullable) UIImage *latestImage;
++@property(nonatomic, assign) NSTimeInterval lastArrival;
++
++@end
++
++@implementation MeliOraBFLFrameInbox
++
++- (instancetype)init {
++    self = [super init];
++    if (self) {
++        _lock = [[NSLock alloc] init];
++    }
++    return self;
++}
++
++- (void)offerImage:(UIImage *)image {
++    if (image == nil || (image.CGImage == NULL && image.CIImage == nil)) {
++        return;
++    }
++    NSTimeInterval now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
++    [self.lock lock];
++    self.latestImage = image;
++    self.lastArrival = now;
++    [self.lock unlock];
++}
++
++- (UIImage *)takeLatestImage {
++    [self.lock lock];
++    UIImage *image = self.latestImage;
++    self.latestImage = nil;
++    [self.lock unlock];
++    return image;
++}
++
++- (BOOL)hasFrameNewerThan:(NSTimeInterval)age {
++    NSTimeInterval now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
++    [self.lock lock];
++    BOOL recent = self.lastArrival > 0 && now - self.lastArrival <= age;
++    [self.lock unlock];
++    return recent;
++}
++
++@end
++
++@interface MeliOraBFLFrameProducer : NSObject
++
++- (instancetype)initWithVideoSource:(RTCVideoSource *)source inbox:(MeliOraBFLFrameInbox *)inbox;
++- (void)start;
++- (void)stopAndDrainWithCompletion:(dispatch_block_t)completion;
++
++@property(nonatomic, strong, readonly) RTCVideoSource *videoSource;
++
++@end
++
++@interface MeliOraBFLFrameProducer ()
++
++@property(nonatomic, strong, nullable) RTCVideoSource *videoSource;
++@property(nonatomic, strong, nullable) RTCVideoCapturer *capturer;
++@property(nonatomic, strong) MeliOraBFLFrameInbox *inbox;
++@property(nonatomic, strong) dispatch_queue_t frameQueue;
++@property(nonatomic, strong, nullable) dispatch_source_t timer;
++@property(nonatomic, strong) CIContext *context;
++@property(nonatomic, assign) BOOL running;
++@property(nonatomic, assign) int64_t lastDeliveryNs;
++
++@end
++
++@implementation MeliOraBFLFrameProducer
++
++- (instancetype)initWithVideoSource:(RTCVideoSource *)source inbox:(MeliOraBFLFrameInbox *)inbox {
++    self = [super init];
++    if (self) {
++        _videoSource = source;
++        _capturer = [[RTCVideoCapturer alloc] initWithDelegate:source];
++        _inbox = inbox;
++        _frameQueue = dispatch_queue_create("org.jitsi.react-native-webrtc.bfl-video.frames", DISPATCH_QUEUE_SERIAL);
++        _context = [CIContext contextWithOptions:@{ kCIContextUseSoftwareRenderer : @NO }];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    if (_timer != nil) {
++        dispatch_source_cancel(_timer);
++    }
++    _capturer.delegate = nil;
++}
++
++- (void)start {
++    dispatch_async(self.frameQueue, ^{
++        if (self.running) {
++            return;
++        }
++        self.running = YES;
++        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.frameQueue);
++        self.timer = timer;
++        uint64_t interval = (NSEC_PER_SEC + MeliOraSyntheticVideoFPS - 1) / MeliOraSyntheticVideoFPS;
++        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, interval, interval / 10);
++        __weak MeliOraBFLFrameProducer *weakSelf = self;
++        dispatch_source_set_event_handler(timer, ^{
++            [weakSelf emitLatestFrame];
++        });
++        dispatch_resume(timer);
++    });
++}
++
++- (void)stopAndDrainWithCompletion:(dispatch_block_t)completion {
++    // A serial-queue continuation drains any conversion or source delivery
++    // already running. The completion must never execute on frameQueue.
++    dispatch_async(self.frameQueue, ^{
++        self.running = NO;
++        if (self.timer != nil) {
++            dispatch_source_cancel(self.timer);
++            self.timer = nil;
++        }
++        self.capturer.delegate = nil;
++        self.capturer = nil;
++        self.videoSource = nil;
++        if (completion != nil) {
++            completion();
++        }
++    });
++}
++
++- (void)emitLatestFrame {
++    @autoreleasepool {
++        if (!self.running || self.videoSource == nil || self.capturer == nil) {
++            return;
++        }
++        const int64_t minimumIntervalNs =
++            (NSEC_PER_SEC + MeliOraSyntheticVideoFPS - 1) / MeliOraSyntheticVideoFPS;
++        CMTime now = CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()),
++                                       NSEC_PER_SEC, kCMTimeRoundingMethod_Default);
++        if (self.lastDeliveryNs > 0 && now.value - self.lastDeliveryNs < minimumIntervalNs) {
++            return;
++        }
++        UIImage *image = [self.inbox takeLatestImage];
++        if (image == nil) {
++            return;
++        }
++        CIImage *input = image.CIImage;
++        if (input == nil && image.CGImage != NULL) {
++            input = [CIImage imageWithCGImage:image.CGImage];
++        }
++        if (input == nil) {
++            return;
++        }
++
++        CGImagePropertyOrientation orientation = kCGImagePropertyOrientationUp;
++        switch (image.imageOrientation) {
++            case UIImageOrientationDown: orientation = kCGImagePropertyOrientationDown; break;
++            case UIImageOrientationLeft: orientation = kCGImagePropertyOrientationLeft; break;
++            case UIImageOrientationRight: orientation = kCGImagePropertyOrientationRight; break;
++            case UIImageOrientationUpMirrored: orientation = kCGImagePropertyOrientationUpMirrored; break;
++            case UIImageOrientationDownMirrored: orientation = kCGImagePropertyOrientationDownMirrored; break;
++            case UIImageOrientationLeftMirrored: orientation = kCGImagePropertyOrientationLeftMirrored; break;
++            case UIImageOrientationRightMirrored: orientation = kCGImagePropertyOrientationRightMirrored; break;
++            default: break;
++        }
++        CIImage *oriented = [input imageByApplyingOrientation:orientation];
++        CGRect bounds = CGRectIntegral(oriented.extent);
++        size_t width = (size_t)CGRectGetWidth(bounds);
++        size_t height = (size_t)CGRectGetHeight(bounds);
++        if (width == 0 || height == 0 || width > 1920 || height > 1920) {
++            return;
++        }
++        CVPixelBufferRef pixelBuffer = NULL;
++        NSDictionary *attributes = @{
++            (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
++            (NSString *)kCVPixelBufferWidthKey : @(width),
++            (NSString *)kCVPixelBufferHeightKey : @(height),
++            (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{}
++        };
++        CVReturn result = CVPixelBufferCreate(kCFAllocatorDefault, width, height,
++                                              kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attributes,
++                                              &pixelBuffer);
++        if (result != kCVReturnSuccess || pixelBuffer == NULL) {
++            return;
++        }
++
++        CIImage *normalized = [oriented imageByApplyingTransform:
++            CGAffineTransformMakeTranslation(-CGRectGetMinX(bounds), -CGRectGetMinY(bounds))];
++        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
++        [self.context render:normalized toCVPixelBuffer:pixelBuffer
++                      bounds:CGRectMake(0, 0, width, height) colorSpace:colorSpace];
++        CGColorSpaceRelease(colorSpace);
++
++        RTCCVPixelBuffer *frameBuffer = [[RTCCVPixelBuffer alloc] initWithPixelBuffer:pixelBuffer];
++        CMTime hostTime = CMClockGetTime(CMClockGetHostTimeClock());
++        CMTime nanosecondTime = CMTimeConvertScale(hostTime, NSEC_PER_SEC, kCMTimeRoundingMethod_Default);
++        if (self.lastDeliveryNs > 0 &&
++            nanosecondTime.value - self.lastDeliveryNs < minimumIntervalNs) {
++            CVPixelBufferRelease(pixelBuffer);
++            return;
++        }
++        RTCVideoFrame *frame = [[RTCVideoFrame alloc] initWithBuffer:frameBuffer
++                                                           rotation:RTCVideoRotation_0
++                                                        timeStampNs:nanosecondTime.value];
++        self.lastDeliveryNs = nanosecondTime.value;
++        [self.videoSource capturer:self.capturer didCaptureVideoFrame:frame];
++        CVPixelBufferRelease(pixelBuffer);
++    }
++}
++
++@end
++
++
++@interface WebRTCModule (MeliOraSyntheticVideoPrivate)
++
++@property(nonatomic, assign) MeliOraSyntheticVideoState meliOraSyntheticVideoState;
++@property(nonatomic, assign) NSUInteger meliOraSyntheticTransitionGeneration;
++@property(nonatomic, copy, nullable) NSString *meliOraSyntheticTrackId;
++@property(nonatomic, strong, nullable) RTCVideoTrack *meliOraSyntheticTrack;
++@property(nonatomic, strong, nullable) MeliOraSyntheticFrameProducer *meliOraSyntheticProducer;
++@property(nonatomic, strong, nullable) dispatch_source_t meliOraSyntheticValidationTimer;
++@property(nonatomic, strong) MeliOraBFLFrameInbox *meliOraBFLInbox;
++@property(nonatomic, strong, nullable) MeliOraBFLFrameProducer *meliOraBFLProducer;
++
++- (nullable RTCVideoTrack *)meliOraUniquePublishedCameraTrackWithFailureReason:(NSString **)failureReason;
++- (nullable MeliOraPhysicalFrameGate *)meliOraFrameGateForTrack:(RTCVideoTrack *)track;
++- (BOOL)meliOraTrack:(RTCVideoTrack *)track hasProtectedPhysicalDelegate:(MeliOraPhysicalFrameGate *)gate;
++- (void)meliOraStopSyntheticProducerAndClearStateWithReason:(NSString *)reason;
++- (void)meliOraAbandonBFLWithReason:(NSString *)reason notify:(BOOL)notify;
++- (void)meliOraReportBFLFailure:(NSString *)reason;
++
++@end
++
+ @implementation WebRTCModule (RTCMediaStream)
++
++- (MeliOraSyntheticVideoState)meliOraSyntheticVideoState {
++    NSNumber *state = objc_getAssociatedObject(self, _cmd);
++    return state ? state.integerValue : MeliOraSyntheticVideoStateIPhone;
++}
++
++- (void)setMeliOraSyntheticVideoState:(MeliOraSyntheticVideoState)state {
++    objc_setAssociatedObject(
++        self, @selector(meliOraSyntheticVideoState), @(state), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (NSUInteger)meliOraSyntheticTransitionGeneration {
++    NSNumber *generation = objc_getAssociatedObject(self, _cmd);
++    return generation.unsignedIntegerValue;
++}
++
++- (void)setMeliOraSyntheticTransitionGeneration:(NSUInteger)generation {
++    objc_setAssociatedObject(self, @selector(meliOraSyntheticTransitionGeneration),
++                             @(generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (NSString *)meliOraSyntheticTrackId {
++    return objc_getAssociatedObject(self, _cmd);
++}
++
++- (void)setMeliOraSyntheticTrackId:(NSString *)trackId {
++    objc_setAssociatedObject(
++        self, @selector(meliOraSyntheticTrackId), trackId, OBJC_ASSOCIATION_COPY_NONATOMIC);
++}
++
++- (RTCVideoTrack *)meliOraSyntheticTrack {
++    return objc_getAssociatedObject(self, _cmd);
++}
++
++- (void)setMeliOraSyntheticTrack:(RTCVideoTrack *)track {
++    objc_setAssociatedObject(self, @selector(meliOraSyntheticTrack),
++                             track, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (MeliOraSyntheticFrameProducer *)meliOraSyntheticProducer {
++    return objc_getAssociatedObject(self, _cmd);
++}
++
++- (void)setMeliOraSyntheticProducer:(MeliOraSyntheticFrameProducer *)producer {
++    objc_setAssociatedObject(
++        self, @selector(meliOraSyntheticProducer), producer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (dispatch_source_t)meliOraSyntheticValidationTimer {
++    return objc_getAssociatedObject(self, _cmd);
++}
++
++- (void)setMeliOraSyntheticValidationTimer:(dispatch_source_t)timer {
++    objc_setAssociatedObject(
++        self, @selector(meliOraSyntheticValidationTimer), timer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (MeliOraBFLFrameInbox *)meliOraBFLInbox {
++    @synchronized (self) {
++        MeliOraBFLFrameInbox *inbox = objc_getAssociatedObject(self, _cmd);
++        if (inbox == nil) {
++            inbox = [[MeliOraBFLFrameInbox alloc] init];
++            objc_setAssociatedObject(self, _cmd, inbox, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        }
++        return inbox;
++    }
++}
++
++- (void)setMeliOraBFLInbox:(MeliOraBFLFrameInbox *)inbox {
++    @synchronized (self) {
++        objc_setAssociatedObject(self, @selector(meliOraBFLInbox), inbox, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++}
++
++- (MeliOraBFLFrameProducer *)meliOraBFLProducer {
++    return objc_getAssociatedObject(self, _cmd);
++}
++
++- (void)setMeliOraBFLProducer:(MeliOraBFLFrameProducer *)producer {
++    objc_setAssociatedObject(self, @selector(meliOraBFLProducer),
++                             producer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (NSError *)meliOraSyntheticErrorWithCode:(NSInteger)code description:(NSString *)description {
++    return [NSError errorWithDomain:MeliOraSyntheticVideoErrorDomain
++                               code:code
++                           userInfo:@{NSLocalizedDescriptionKey : description}];
++}
++
++- (void)meliOraCompleteSyntheticOperation:(void (^)(NSError *error))completion error:(NSError *)error {
++    if (!completion) {
++        return;
++    }
++    dispatch_async(dispatch_get_main_queue(), ^{
++        completion(error);
++    });
++}
++
++- (void)offerExperimentalBFLImage:(UIImage *)image {
++    [self.meliOraBFLInbox offerImage:image];
++}
++
++- (void)meliOraReportBFLFailure:(NSString *)reason {
++    NSError *error = [self meliOraSyntheticErrorWithCode:20 description:reason];
++    RCTLogWarn(@"[MeliOraBFLVideo] %@", reason);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [[NSNotificationCenter defaultCenter] postNotificationName:MeliOraExperimentalBFLVideoDidFailNotification
++                                                            object:self userInfo:@{ @"error" : error }];
++    });
++}
++
++- (MeliOraPhysicalFrameGate *)meliOraFrameGateForTrack:(RTCVideoTrack *)track {
++    return track ? objc_getAssociatedObject(track, &MeliOraPhysicalFrameGateKey) : nil;
++}
++
++- (BOOL)meliOraTrack:(RTCVideoTrack *)track hasProtectedPhysicalDelegate:(MeliOraPhysicalFrameGate *)gate {
++    if (gate == nil || ![track.captureController isKindOfClass:[VideoCaptureController class]]) {
++        return NO;
++    }
++    VideoCaptureController *controller = (VideoCaptureController *)track.captureController;
++    id<RTCVideoCapturerDelegate> delegate = controller.capturer.delegate;
++    if (delegate == gate) {
++        return YES;
++    }
++    return [delegate isKindOfClass:[VideoEffectProcessor class]] &&
++        ((VideoEffectProcessor *)delegate).frameSink == gate;
++}
++
++- (RTCVideoTrack *)meliOraUniquePublishedCameraTrackWithFailureReason:(NSString **)failureReason
++                                                   allowMuted:(BOOL)allowMuted {
++    NSMutableDictionary<NSString *, RTCVideoTrack *> *candidates = [NSMutableDictionary dictionary];
++
++    for (RTCPeerConnection *peerConnection in self.peerConnections.allValues) {
++        for (RTCRtpSender *sender in peerConnection.senders) {
++            RTCMediaStreamTrack *senderTrack = sender.track;
++            if (senderTrack == nil || ![senderTrack.kind isEqualToString:@"video"]) {
++                continue;
++            }
++
++            RTCMediaStreamTrack *localTrack = self.localTracks[senderTrack.trackId];
++            if (localTrack == nil || ![localTrack isKindOfClass:[RTCVideoTrack class]] ||
++                ![localTrack isEqual:senderTrack]) {
++                continue;
++            }
++
++            RTCVideoTrack *videoTrack = (RTCVideoTrack *)localTrack;
++            if (![videoTrack.captureController isKindOfClass:[VideoCaptureController class]]) {
++                continue;
++            }
++            candidates[videoTrack.trackId] = videoTrack;
++        }
++    }
++
++    if (candidates.count != 1) {
++        if (failureReason) {
++            *failureReason = [NSString stringWithFormat:
++                @"Expected one published local camera track, found %lu.",
++                (unsigned long)candidates.count];
++        }
++        return nil;
++    }
++
++    RTCVideoTrack *track = candidates.allValues.firstObject;
++    if (!allowMuted && !track.isEnabled) {
++        if (failureReason) {
++            *failureReason = @"The published camera track is muted or disabled.";
++        }
++        return nil;
++    }
++    if (track.readyState != RTCMediaStreamTrackStateLive) {
++        if (failureReason) {
++            *failureReason = @"The published camera track is no longer live.";
++        }
++        return nil;
++    }
++    return track;
++}
++
++- (RTCVideoTrack *)meliOraUniquePublishedCameraTrackWithFailureReason:(NSString **)failureReason {
++    return [self meliOraUniquePublishedCameraTrackWithFailureReason:failureReason allowMuted:NO];
++}
++
++- (BOOL)meliOraTrackIsStillPublished:(RTCVideoTrack *)expectedTrack {
++    NSString *failureReason = nil;
++    RTCVideoTrack *currentTrack = [self meliOraUniquePublishedCameraTrackWithFailureReason:&failureReason];
++    return currentTrack == expectedTrack && [currentTrack.trackId isEqualToString:expectedTrack.trackId] &&
++        [currentTrack.source isEqual:expectedTrack.source];
++}
++
++- (void)meliOraStopSyntheticValidationTimer {
++    if (self.meliOraSyntheticValidationTimer) {
++        dispatch_source_cancel(self.meliOraSyntheticValidationTimer);
++        self.meliOraSyntheticValidationTimer = nil;
++    }
++}
++
++- (void)meliOraStartSyntheticValidationTimer {
++    [self meliOraStopSyntheticValidationTimer];
++    dispatch_source_t timer = dispatch_source_create(
++        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.workerQueue);
++    self.meliOraSyntheticValidationTimer = timer;
++    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
++
++    __weak WebRTCModule *weakSelf = self;
++    dispatch_source_set_event_handler(timer, ^{
++        WebRTCModule *strongSelf = weakSelf;
++        if (strongSelf == nil) {
++            return;
++        }
++
++        MeliOraSyntheticVideoState state = strongSelf.meliOraSyntheticVideoState;
++        if (state != MeliOraSyntheticVideoStateSynthetic && state != MeliOraSyntheticVideoStateBFL) {
++            return;
++        }
++
++        NSString *failureReason = nil;
++        RTCVideoTrack *track = [strongSelf meliOraUniquePublishedCameraTrackWithFailureReason:&failureReason
++                                                                                   allowMuted:YES];
++        RTCVideoSource *expectedSource = state == MeliOraSyntheticVideoStateBFL
++            ? strongSelf.meliOraBFLProducer.videoSource : strongSelf.meliOraSyntheticProducer.videoSource;
++        BOOL sameSource = track != nil &&
++            [track.source isEqual:expectedSource];
++        if (track == nil || track != strongSelf.meliOraSyntheticTrack ||
++            ![track.trackId isEqualToString:strongSelf.meliOraSyntheticTrackId] || !sameSource) {
++            NSString *reason = failureReason ?: @"Jitsi replaced the published camera track.";
++            if (state == MeliOraSyntheticVideoStateBFL) {
++                [strongSelf meliOraAbandonBFLWithReason:reason notify:YES];
++            } else {
++                [strongSelf meliOraStopSyntheticProducerAndClearStateWithReason:reason];
++            }
++        } else if (state == MeliOraSyntheticVideoStateBFL &&
++                   ![strongSelf.meliOraBFLInbox hasFrameNewerThan:MeliOraBFLFrameTimeout]) {
++            MeliOraBFLFrameProducer *producer = strongSelf.meliOraBFLProducer;
++            strongSelf.meliOraSyntheticTransitionGeneration += 1;
++            NSUInteger generation = strongSelf.meliOraSyntheticTransitionGeneration;
++            strongSelf.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSwitching;
++            [strongSelf meliOraStopSyntheticValidationTimer];
++            __weak WebRTCModule *weakModule = strongSelf;
++            dispatch_queue_t workerQueue = strongSelf.workerQueue;
++            [producer stopAndDrainWithCompletion:^{
++                dispatch_async(workerQueue, ^{
++                    WebRTCModule *module = weakModule;
++                    if (module == nil || module.meliOraBFLProducer != producer ||
++                        module.meliOraSyntheticTransitionGeneration != generation ||
++                        module.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateSwitching) {
++                        return;
++                    }
++                    module.meliOraBFLProducer = nil;
++                    module.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateBFLStalled;
++                    [module meliOraReportBFLFailure:@"BFL frames stopped arriving. External video was suspended; the iPhone camera was not restarted."];
++                });
++            }];
++        }
++    });
++    dispatch_resume(timer);
++}
++
++- (void)meliOraStopSyntheticProducerAndClearStateWithReason:(NSString *)reason {
++    self.meliOraSyntheticTransitionGeneration += 1;
++    [[self meliOraFrameGateForTrack:self.meliOraSyntheticTrack] closeAndDrain:nil];
++    [self meliOraStopSyntheticValidationTimer];
++    [self.meliOraSyntheticProducer stopAndDrain];
++    self.meliOraSyntheticProducer = nil;
++    self.meliOraSyntheticTrack = nil;
++    self.meliOraSyntheticTrackId = nil;
++    self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++    RCTLogWarn(@"[MeliOraSyntheticVideo] Synthetic capture stopped: %@", reason);
++}
++
++- (void)meliOraAbandonBFLWithReason:(NSString *)reason notify:(BOOL)notify {
++    if (self.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateBFL &&
++        self.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateBFLStalled &&
++        self.meliOraBFLProducer == nil) {
++        return;
++    }
++    self.meliOraSyntheticTransitionGeneration += 1;
++    NSUInteger generation = self.meliOraSyntheticTransitionGeneration;
++    self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSwitching;
++    [[self meliOraFrameGateForTrack:self.meliOraSyntheticTrack] closeAndDrain:nil];
++    [self meliOraStopSyntheticValidationTimer];
++    MeliOraBFLFrameProducer *producer = self.meliOraBFLProducer;
++    __weak WebRTCModule *weakSelf = self;
++    dispatch_queue_t workerQueue = self.workerQueue;
++    dispatch_block_t finish = ^{
++        dispatch_async(workerQueue, ^{
++            WebRTCModule *strongSelf = weakSelf;
++            if (strongSelf == nil || strongSelf.meliOraSyntheticTransitionGeneration != generation) {
++                return;
++            }
++            strongSelf.meliOraBFLProducer = nil;
++            strongSelf.meliOraSyntheticTrack = nil;
++            strongSelf.meliOraSyntheticTrackId = nil;
++            strongSelf.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++            if (notify) {
++                [strongSelf meliOraReportBFLFailure:reason];
++            } else {
++                RCTLogInfo(@"[MeliOraBFLVideo] BFL capture abandoned: %@", reason);
++            }
++        });
++    };
++    if (producer != nil) {
++        [producer stopAndDrainWithCompletion:finish];
++    } else {
++        finish();
++    }
++}
++
++- (void)setExperimentalSyntheticVideoEnabled:(BOOL)enabled
++                                  completion:(void (^)(NSError *error))completion {
++    dispatch_async(self.workerQueue, ^{
++        MeliOraSyntheticVideoState state = self.meliOraSyntheticVideoState;
++        if (state == MeliOraSyntheticVideoStateBFL || state == MeliOraSyntheticVideoStateBFLStalled) {
++            NSError *error = [self meliOraSyntheticErrorWithCode:21
++                                                     description:@"BFL video owns the outgoing camera source."];
++            [self meliOraCompleteSyntheticOperation:completion error:error];
++            return;
++        }
++        if (state == MeliOraSyntheticVideoStateSwitching) {
++            NSError *error = [self meliOraSyntheticErrorWithCode:1
++                                                     description:@"A video-source transition is already in progress."];
++            [self meliOraCompleteSyntheticOperation:completion error:error];
++            return;
++        }
++
++        if (enabled && state == MeliOraSyntheticVideoStateSynthetic) {
++            NSError *error = [self meliOraSyntheticErrorWithCode:2
++                                                     description:@"Synthetic video is already active."];
++            [self meliOraCompleteSyntheticOperation:completion error:error];
++            return;
++        }
++        if (!enabled && state == MeliOraSyntheticVideoStateIPhone) {
++            NSError *error = [self meliOraSyntheticErrorWithCode:3
++                                                     description:@"Synthetic video is not active."];
++            [self meliOraCompleteSyntheticOperation:completion error:error];
++            return;
++        }
++
++        if (enabled) {
++            NSString *failureReason = nil;
++            RTCVideoTrack *track = [self meliOraUniquePublishedCameraTrackWithFailureReason:&failureReason];
++            if (track == nil) {
++                NSError *error = [self meliOraSyntheticErrorWithCode:4 description:failureReason];
++                [self meliOraCompleteSyntheticOperation:completion error:error];
++                return;
++            }
++            MeliOraPhysicalFrameGate *gate = [self meliOraFrameGateForTrack:track];
++            if (![self meliOraTrack:track hasProtectedPhysicalDelegate:gate]) {
++                NSError *error = [self meliOraSyntheticErrorWithCode:8
++                                                         description:@"The physical camera does not have a protected frame path."];
++                [self meliOraCompleteSyntheticOperation:completion error:error];
++                return;
++            }
++
++            self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSwitching;
++            self.meliOraSyntheticTrack = track;
++            self.meliOraSyntheticTrackId = track.trackId;
++            NSUInteger transitionGeneration = self.meliOraSyntheticTransitionGeneration + 1;
++            self.meliOraSyntheticTransitionGeneration = transitionGeneration;
++            __weak WebRTCModule *weakSelf = self;
++            [gate closeAndDrain:^{
++                WebRTCModule *strongSelf = weakSelf;
++                if (strongSelf == nil) {
++                    if (completion) {
++                        NSError *error = [NSError errorWithDomain:MeliOraSyntheticVideoErrorDomain
++                                                             code:10
++                                                         userInfo:@{NSLocalizedDescriptionKey : @"The WebRTC module was released during the transition."}];
++                        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
++                    }
++                    return;
++                }
++                if (strongSelf.meliOraSyntheticTransitionGeneration != transitionGeneration ||
++                    strongSelf.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateSwitching ||
++                    strongSelf.meliOraSyntheticTrack != track ||
++                    ![strongSelf.meliOraSyntheticTrackId isEqualToString:track.trackId]) {
++                    NSError *error = [strongSelf meliOraSyntheticErrorWithCode:9
++                                                                  description:@"The camera track was invalidated during the transition."];
++                    [strongSelf meliOraCompleteSyntheticOperation:completion error:error];
++                    return;
++                }
++
++                if (![strongSelf meliOraTrackIsStillPublished:track] ||
++                    ![strongSelf meliOraTrack:track hasProtectedPhysicalDelegate:gate]) {
++                    strongSelf.meliOraSyntheticTrackId = nil;
++                    strongSelf.meliOraSyntheticTrack = nil;
++                    strongSelf.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++                    NSError *error = [strongSelf meliOraSyntheticErrorWithCode:5
++                                                                  description:@"The published camera track changed while closing its frame path."];
++                    [strongSelf meliOraCompleteSyntheticOperation:completion error:error];
++                    return;
++                }
++
++                VideoCaptureController *controller = (VideoCaptureController *)track.captureController;
++                [controller stopCapture]; // Existing synchronous wait inside VideoCaptureController.
++                if (![strongSelf meliOraTrackIsStillPublished:track]) {
++                    strongSelf.meliOraSyntheticTrackId = nil;
++                    strongSelf.meliOraSyntheticTrack = nil;
++                    strongSelf.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++                    NSError *error = [strongSelf meliOraSyntheticErrorWithCode:5
++                                                                  description:@"The published camera track changed while stopping capture."];
++                    [strongSelf meliOraCompleteSyntheticOperation:completion error:error];
++                    return;
++                }
++
++                NSError *producerError = nil;
++                MeliOraSyntheticFrameProducer *producer =
++                    [[MeliOraSyntheticFrameProducer alloc] initWithVideoSource:track.source error:&producerError];
++                if (producer == nil) {
++                    if ([strongSelf meliOraTrack:track hasProtectedPhysicalDelegate:gate] && [gate open]) {
++                        [controller startCapture];
++                    }
++                    strongSelf.meliOraSyntheticTrackId = nil;
++                    strongSelf.meliOraSyntheticTrack = nil;
++                    strongSelf.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++                    [strongSelf meliOraCompleteSyntheticOperation:completion error:producerError];
++                    return;
++                }
++
++                strongSelf.meliOraSyntheticProducer = producer;
++                [producer start];
++                strongSelf.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSynthetic;
++                [strongSelf meliOraStartSyntheticValidationTimer];
++                RCTLogInfo(@"[MeliOraSyntheticVideo] Synthetic 640x480 capture started for track %@.", track.trackId);
++                [strongSelf meliOraCompleteSyntheticOperation:completion error:nil];
++            }];
++            return;
++        }
++
++        self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSwitching;
++        NSString *expectedTrackId = self.meliOraSyntheticTrackId;
++        RTCVideoTrack *expectedTrack = self.meliOraSyntheticTrack;
++        RTCVideoSource *expectedVideoSource = self.meliOraSyntheticProducer.videoSource;
++        [self meliOraStopSyntheticValidationTimer];
++        [self.meliOraSyntheticProducer stopAndDrain];
++        self.meliOraSyntheticProducer = nil;
++
++        NSString *failureReason = nil;
++        RTCVideoTrack *currentTrack = [self meliOraUniquePublishedCameraTrackWithFailureReason:&failureReason];
++        if (currentTrack == nil || currentTrack != expectedTrack ||
++            ![currentTrack.trackId isEqualToString:expectedTrackId] ||
++            ![currentTrack.source isEqual:expectedVideoSource]) {
++            self.meliOraSyntheticTrackId = nil;
++            self.meliOraSyntheticTrack = nil;
++            self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++            NSError *error = [self meliOraSyntheticErrorWithCode:6
++                                                     description:failureReason ?: @"The published camera track was replaced."];
++            [self meliOraCompleteSyntheticOperation:completion error:error];
++            return;
++        }
++
++        MeliOraPhysicalFrameGate *gate = [self meliOraFrameGateForTrack:currentTrack];
++        if (![self meliOraTrack:currentTrack hasProtectedPhysicalDelegate:gate] || ![gate open]) {
++            self.meliOraSyntheticTrackId = nil;
++            self.meliOraSyntheticTrack = nil;
++            self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++            NSError *error = [self meliOraSyntheticErrorWithCode:8
++                                                     description:@"The physical camera frame path could not be reopened safely."];
++            [self meliOraCompleteSyntheticOperation:completion error:error];
++            return;
++        }
++
++        VideoCaptureController *controller = (VideoCaptureController *)currentTrack.captureController;
++        [controller startCapture];
++        self.meliOraSyntheticTrackId = nil;
++        self.meliOraSyntheticTrack = nil;
++        self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++        RCTLogInfo(@"[MeliOraSyntheticVideo] iPhone capture restarted for track %@.", currentTrack.trackId);
++        [self meliOraCompleteSyntheticOperation:completion error:nil];
++    });
++}
++
++- (void)setExperimentalBFLVideoEnabled:(BOOL)enabled
++                             completion:(void (^)(NSError *error))completion {
++    dispatch_async(self.workerQueue, ^{
++        MeliOraSyntheticVideoState state = self.meliOraSyntheticVideoState;
++        if (state == MeliOraSyntheticVideoStateSwitching) {
++            [self meliOraCompleteSyntheticOperation:completion error:
++                [self meliOraSyntheticErrorWithCode:1 description:@"A video-source transition is already in progress."]];
++            return;
++        }
++        BOOL restoringMutedBFL = enabled && state == MeliOraSyntheticVideoStateBFLStalled &&
++            self.meliOraSyntheticTrack != nil && !self.meliOraSyntheticTrack.isEnabled;
++        if (enabled && state != MeliOraSyntheticVideoStateIPhone && !restoringMutedBFL) {
++            [self meliOraCompleteSyntheticOperation:completion error:
++                [self meliOraSyntheticErrorWithCode:22 description:@"An external video source is already active."]];
++            return;
++        }
++        if (!enabled && state != MeliOraSyntheticVideoStateBFL &&
++            state != MeliOraSyntheticVideoStateBFLStalled) {
++            [self meliOraCompleteSyntheticOperation:completion error:
++                [self meliOraSyntheticErrorWithCode:23 description:@"BFL video is not active."]];
++            return;
++        }
++
++        if (enabled) {
++            MeliOraBFLFrameInbox *inbox = self.meliOraBFLInbox;
++            if (![inbox hasFrameNewerThan:MeliOraBFLFrameTimeout]) {
++                [self meliOraCompleteSyntheticOperation:completion error:
++                    [self meliOraSyntheticErrorWithCode:24 description:@"No recent BFL image is available."]];
++                return;
++            }
++            NSString *failureReason = nil;
++            RTCVideoTrack *track = [self meliOraUniquePublishedCameraTrackWithFailureReason:&failureReason
++                                                                                allowMuted:restoringMutedBFL];
++            if (track == nil) {
++                [self meliOraCompleteSyntheticOperation:completion error:
++                    [self meliOraSyntheticErrorWithCode:4 description:failureReason]];
++                return;
++            }
++            MeliOraPhysicalFrameGate *gate = [self meliOraFrameGateForTrack:track];
++            if (![self meliOraTrack:track hasProtectedPhysicalDelegate:gate]) {
++                [self meliOraCompleteSyntheticOperation:completion error:
++                    [self meliOraSyntheticErrorWithCode:8 description:@"The physical camera has no protected frame path."]];
++                return;
++            }
++
++            if (restoringMutedBFL &&
++                (track != self.meliOraSyntheticTrack ||
++                 ![track.trackId isEqualToString:self.meliOraSyntheticTrackId])) {
++                [self meliOraCompleteSyntheticOperation:completion error:
++                    [self meliOraSyntheticErrorWithCode:6 description:@"The muted BFL camera track was replaced."]];
++                return;
++            }
++
++            self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSwitching;
++            self.meliOraSyntheticTrack = track;
++            self.meliOraSyntheticTrackId = track.trackId;
++            self.meliOraSyntheticTransitionGeneration += 1;
++            NSUInteger generation = self.meliOraSyntheticTransitionGeneration;
++            __weak WebRTCModule *weakSelf = self;
++            [gate closeAndDrain:^{
++                WebRTCModule *module = weakSelf;
++                if (module == nil) {
++                    NSError *error = [NSError errorWithDomain:MeliOraSyntheticVideoErrorDomain code:10
++                                                     userInfo:@{NSLocalizedDescriptionKey : @"The WebRTC module was released."}];
++                    dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(error); });
++                    return;
++                }
++                if (module.meliOraSyntheticTransitionGeneration != generation ||
++                    module.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateSwitching ||
++                    module.meliOraSyntheticTrack != track) {
++                    [module meliOraCompleteSyntheticOperation:completion error:
++                        [module meliOraSyntheticErrorWithCode:9 description:@"The camera track was invalidated."]];
++                    return;
++                }
++                if ([module meliOraUniquePublishedCameraTrackWithFailureReason:nil allowMuted:restoringMutedBFL] != track ||
++                    ![module meliOraTrack:track hasProtectedPhysicalDelegate:gate] ||
++                    ![inbox hasFrameNewerThan:MeliOraBFLFrameTimeout]) {
++                    if (!restoringMutedBFL &&
++                        [module meliOraUniquePublishedCameraTrackWithFailureReason:nil allowMuted:NO] == track &&
++                        [module meliOraTrack:track hasProtectedPhysicalDelegate:gate]) {
++                        [gate open];
++                    }
++                    if (!restoringMutedBFL) {
++                        module.meliOraSyntheticTrack = nil;
++                        module.meliOraSyntheticTrackId = nil;
++                    }
++                    module.meliOraSyntheticVideoState = restoringMutedBFL
++                        ? MeliOraSyntheticVideoStateBFLStalled : MeliOraSyntheticVideoStateIPhone;
++                    [module meliOraCompleteSyntheticOperation:completion error:
++                        [module meliOraSyntheticErrorWithCode:25 description:@"The camera track or BFL image became unavailable."]];
++                    return;
++                }
++
++                VideoCaptureController *controller = (VideoCaptureController *)track.captureController;
++                if (!restoringMutedBFL) {
++                    [controller stopCapture]; // Existing synchronous wait is a known residual risk.
++                }
++                if ([module meliOraUniquePublishedCameraTrackWithFailureReason:nil allowMuted:restoringMutedBFL] != track ||
++                    ![module meliOraTrack:track hasProtectedPhysicalDelegate:gate] ||
++                    ![inbox hasFrameNewerThan:MeliOraBFLFrameTimeout]) {
++                    if (!restoringMutedBFL &&
++                        [module meliOraUniquePublishedCameraTrackWithFailureReason:nil allowMuted:NO] == track &&
++                        [module meliOraTrack:track hasProtectedPhysicalDelegate:gate] && [gate open]) {
++                        [controller startCapture];
++                    }
++                    if (!restoringMutedBFL) {
++                        module.meliOraSyntheticTrack = nil;
++                        module.meliOraSyntheticTrackId = nil;
++                    }
++                    module.meliOraSyntheticVideoState = restoringMutedBFL
++                        ? MeliOraSyntheticVideoStateBFLStalled : MeliOraSyntheticVideoStateIPhone;
++                    [module meliOraCompleteSyntheticOperation:completion error:
++                        [module meliOraSyntheticErrorWithCode:25 description:@"The camera track or BFL image became unavailable."]];
++                    return;
++                }
++
++                MeliOraBFLFrameProducer *producer =
++                    [[MeliOraBFLFrameProducer alloc] initWithVideoSource:track.source inbox:inbox];
++                module.meliOraBFLProducer = producer;
++                [producer start];
++                module.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateBFL;
++                [module meliOraStartSyntheticValidationTimer];
++                RCTLogInfo(@"[MeliOraBFLVideo] External BFL capture started for track %@.", track.trackId);
++                [module meliOraCompleteSyntheticOperation:completion error:nil];
++            }];
++            return;
++        }
++
++        self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateSwitching;
++        self.meliOraSyntheticTransitionGeneration += 1;
++        NSUInteger generation = self.meliOraSyntheticTransitionGeneration;
++        RTCVideoTrack *expectedTrack = self.meliOraSyntheticTrack;
++        NSString *expectedTrackId = self.meliOraSyntheticTrackId;
++        RTCVideoSource *expectedSource = expectedTrack.source;
++        MeliOraBFLFrameProducer *producer = self.meliOraBFLProducer;
++        [self meliOraStopSyntheticValidationTimer];
++        __weak WebRTCModule *weakSelf = self;
++        dispatch_queue_t workerQueue = self.workerQueue;
++        dispatch_block_t finish = ^{
++            dispatch_async(workerQueue, ^{
++                WebRTCModule *module = weakSelf;
++                if (module == nil) {
++                    NSError *error = [NSError errorWithDomain:MeliOraSyntheticVideoErrorDomain code:10
++                                                     userInfo:@{NSLocalizedDescriptionKey : @"The WebRTC module was released."}];
++                    dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(error); });
++                    return;
++                }
++                if (module.meliOraSyntheticTransitionGeneration != generation ||
++                    module.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateSwitching) {
++                    [module meliOraCompleteSyntheticOperation:completion error:
++                        [module meliOraSyntheticErrorWithCode:9 description:@"The camera track was invalidated."]];
++                    return;
++                }
++                module.meliOraBFLProducer = nil;
++                NSString *failureReason = nil;
++                RTCVideoTrack *track = [module meliOraUniquePublishedCameraTrackWithFailureReason:&failureReason
++                                                                                       allowMuted:YES];
++                if (track == nil || track != expectedTrack ||
++                    ![track.trackId isEqualToString:expectedTrackId] ||
++                    ![track.source isEqual:expectedSource]) {
++                    module.meliOraSyntheticTrack = nil;
++                    module.meliOraSyntheticTrackId = nil;
++                    module.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++                    [module meliOraCompleteSyntheticOperation:completion error:
++                        [module meliOraSyntheticErrorWithCode:6 description:failureReason ?: @"The published camera track was replaced."]];
++                    return;
++                }
++                MeliOraPhysicalFrameGate *gate = [module meliOraFrameGateForTrack:track];
++                if (![module meliOraTrack:track hasProtectedPhysicalDelegate:gate] ||
++                    (track.isEnabled && ![gate open])) {
++                    module.meliOraSyntheticTrack = nil;
++                    module.meliOraSyntheticTrackId = nil;
++                    module.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++                    [module meliOraCompleteSyntheticOperation:completion error:
++                        [module meliOraSyntheticErrorWithCode:8 description:@"The physical frame path could not be reopened."]];
++                    return;
++                }
++                if (track.isEnabled) {
++                    [(VideoCaptureController *)track.captureController startCapture];
++                }
++                module.meliOraSyntheticTrack = nil;
++                module.meliOraSyntheticTrackId = nil;
++                module.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++                RCTLogInfo(@"[MeliOraBFLVideo] iPhone capture %@ for track %@.",
++                           track.isEnabled ? @"restarted" : @"selected while muted", track.trackId);
++                [module meliOraCompleteSyntheticOperation:completion error:nil];
++            });
++        };
++        if (producer != nil) {
++            [producer stopAndDrainWithCompletion:finish];
++        } else {
++            finish(); // A timed-out producer was already drained.
++        }
++    });
++}
+ 
+ - (VideoEffectProcessor *)videoEffectProcessor {
+     return objc_getAssociatedObject(self, _cmd);
+@@ -133,13 +1315,23 @@
+ #endif
+ 
+     if (hasRuntimeVideoDevice) {
+-        RTCCameraVideoCapturer *videoCapturer = [[RTCCameraVideoCapturer alloc] initWithDelegate:videoSource];
++        MeliOraPhysicalFrameGate *frameGate =
++            [[MeliOraPhysicalFrameGate alloc] initWithVideoSource:videoSource callbackQueue:self.workerQueue];
++        objc_setAssociatedObject(videoTrack, &MeliOraPhysicalFrameGateKey, frameGate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        RTCCameraVideoCapturer *videoCapturer = [[RTCCameraVideoCapturer alloc] initWithDelegate:frameGate];
+         VideoCaptureController *videoCaptureController =
+             [[VideoCaptureController alloc] initWithCapturer:videoCapturer andConstraints:constraints[@"video"]];
+         videoCaptureController.enableMultitaskingCameraAccess =
+             [WebRTCModuleOptions sharedInstance].enableMultitaskingCameraAccess;
+         videoTrack.captureController = videoCaptureController;
+-        [videoCaptureController startCapture];
++        if (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateIPhone) {
++            [videoCaptureController startCapture];
++        } else {
++            // A replacement camera track must never open a physical capture
++            // path while the published source is external or switching.
++            videoTrack.isEnabled = NO;
++            [frameGate closeAndDrain:nil];
++        }
+     }
+ 
+     return videoTrack;
+@@ -406,6 +1598,22 @@
+ 
+     RTCMediaStreamTrack *track = self.localTracks[trackID];
+     if (track) {
++        if ([track isKindOfClass:[RTCVideoTrack class]]) {
++            [[self meliOraFrameGateForTrack:(RTCVideoTrack *)track] closeAndDrain:nil];
++        }
++        if ([trackID isEqualToString:self.meliOraSyntheticTrackId]) {
++            if (self.meliOraBFLProducer != nil ||
++                self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateBFLStalled) {
++                [self meliOraAbandonBFLWithReason:@"The BFL camera track was released." notify:YES];
++            } else if (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateSynthetic) {
++                [self meliOraStopSyntheticProducerAndClearStateWithReason:@"The synthetic camera track was released."];
++            } else {
++                self.meliOraSyntheticTransitionGeneration += 1;
++                self.meliOraSyntheticTrack = nil;
++                self.meliOraSyntheticTrackId = nil;
++                self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++            }
++        }
+         track.isEnabled = NO;
+         [track.captureController stopCapture];
+         [self.localTracks removeObjectForKey:trackID];
+@@ -419,12 +1627,80 @@
+         return;
+     }
+ 
++    BOOL isExternalTrack = [trackID isEqualToString:self.meliOraSyntheticTrackId];
++    if (!isExternalTrack && enabled && [track isKindOfClass:[RTCVideoTrack class]] &&
++        [track.captureController isKindOfClass:[VideoCaptureController class]] &&
++        self.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateIPhone) {
++        RTCVideoTrack *cameraTrack = (RTCVideoTrack *)track;
++        [[self meliOraFrameGateForTrack:cameraTrack] closeAndDrain:nil];
++        track.isEnabled = NO;
++        RCTLogWarn(@"[MeliOraBFLVideo] Replacement camera enable deferred while external video is active.");
++        return;
++    }
++    if (isExternalTrack && enabled && self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateSwitching) {
++        RCTLogWarn(@"[MeliOraSyntheticVideo] Ignoring camera enable during a source transition.");
++        return;
++    }
++    if (isExternalTrack && !enabled) {
++        if (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateSynthetic) {
++            [self meliOraStopSyntheticProducerAndClearStateWithReason:@"The synthetic camera track was muted."];
++        } else if (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateSwitching) {
++            self.meliOraSyntheticTransitionGeneration += 1;
++            self.meliOraSyntheticTrack = nil;
++            self.meliOraSyntheticTrackId = nil;
++            self.meliOraSyntheticVideoState = MeliOraSyntheticVideoStateIPhone;
++        }
++    }
++
++    if (isExternalTrack && enabled &&
++        (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateBFLStalled ||
++         (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateBFL &&
++          ![self.meliOraBFLInbox hasFrameNewerThan:MeliOraBFLFrameTimeout]))) {
++        // Keep the native track disabled until BFL is available. Never open the
++        // physical gate as a side effect of an unsuccessful external unmute.
++        track.isEnabled = NO;
++        [self meliOraReportBFLFailure:@"BFL frames are unavailable while unmuting."];
++        return;
++    }
++
+     track.isEnabled = enabled;
+ #if !TARGET_OS_TV
+     if (track.captureController) {  // It could be a remote track!
+         if (enabled) {
+-            [track.captureController startCapture];
++            // The physical capturer must remain stopped while this track's
++            // existing source is being fed by the synthetic producer.
++            if (!(isExternalTrack &&
++                  (self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateSynthetic ||
++                   self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateBFL ||
++                   self.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateBFLStalled))) {
++                if ([track isKindOfClass:[RTCVideoTrack class]] &&
++                    [track.captureController isKindOfClass:[VideoCaptureController class]]) {
++                    RTCVideoTrack *cameraTrack = (RTCVideoTrack *)track;
++                    MeliOraPhysicalFrameGate *gate = [self meliOraFrameGateForTrack:cameraTrack];
++                    if (gate == nil || ![self meliOraTrack:cameraTrack hasProtectedPhysicalDelegate:gate]) {
++                        RCTLogWarn(@"[MeliOraSyntheticVideo] Camera enable rejected: unprotected frame path.");
++                        track.isEnabled = NO;
++                        return;
++                    }
++                    if (![gate open]) {
++                        __weak WebRTCModule *weakSelf = self;
++                        [gate closeAndDrain:^{
++                            WebRTCModule *strongSelf = weakSelf;
++                            if (strongSelf != nil && strongSelf.meliOraSyntheticVideoState == MeliOraSyntheticVideoStateIPhone &&
++                                strongSelf.localTracks[trackID] == cameraTrack && cameraTrack.isEnabled &&
++                                [strongSelf meliOraTrack:cameraTrack hasProtectedPhysicalDelegate:gate] && [gate open]) {
++                                [cameraTrack.captureController startCapture];
++                            }
++                        }];
++                        return;
++                    }
++                }
++                [track.captureController startCapture];
++            }
+         } else {
++            if ([track isKindOfClass:[RTCVideoTrack class]]) {
++                [[self meliOraFrameGateForTrack:(RTCVideoTrack *)track] closeAndDrain:nil];
++            }
+             [track.captureController stopCapture];
+         }
+     }
+@@ -440,6 +1716,13 @@
+     RTCMediaStreamTrack *track = self.localTracks[trackID];
+     if (track) {
+         if ([track.kind isEqualToString:@"video"]) {
++            if ([trackID isEqualToString:self.meliOraSyntheticTrackId] &&
++                self.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateIPhone) {
++                NSError *error = [self meliOraSyntheticErrorWithCode:7
++                                                         description:@"Camera constraints cannot change while external video is active."];
++                reject(@"E_SYNTHETIC_VIDEO_ACTIVE", error.localizedDescription, error);
++                return;
++            }
+             RTCVideoTrack *videoTrack = (RTCVideoTrack *)track;
+             if ([videoTrack.captureController isKindOfClass:[CaptureController class]]) {
+                 CaptureController *vcc = (CaptureController *)videoTrack.captureController;
+@@ -472,28 +1755,42 @@
+ 
+ RCT_EXPORT_METHOD(mediaStreamTrackSetVideoEffects : (nonnull NSString *)trackID names : (nonnull NSArray<NSString *> *)
+                       names) {
+-    RTCMediaStreamTrack *track = self.localTracks[trackID];
+-    if (track == nil) {
+-        return;
+-    }
+-
+-    RTCVideoTrack *videoTrack = (RTCVideoTrack *)track;
+-    RTCVideoSource *videoSource = videoTrack.source;
+-
+-    NSMutableArray *processors = [[NSMutableArray alloc] init];
+-    for (NSString *name in names) {
+-        NSObject<VideoFrameProcessorDelegate> *processor = [ProcessorProvider getProcessor:name];
+-        if (processor != nil) {
+-            [processors addObject:processor];
+-        }
+-    }
+-
+-    self.videoEffectProcessor = [[VideoEffectProcessor alloc] initWithProcessors:processors videoSource:videoSource];
+-
+-    VideoCaptureController *vcc = (VideoCaptureController *)videoTrack.captureController;
+-    RTCVideoCapturer *capturer = vcc.capturer;
+-
+-    capturer.delegate = self.videoEffectProcessor;
++    dispatch_async(self.workerQueue, ^{
++        RTCMediaStreamTrack *track = self.localTracks[trackID];
++        if (![track isKindOfClass:[RTCVideoTrack class]]) {
++            return;
++        }
++        RTCVideoTrack *videoTrack = (RTCVideoTrack *)track;
++        if ([trackID isEqualToString:self.meliOraSyntheticTrackId] &&
++            self.meliOraSyntheticVideoState != MeliOraSyntheticVideoStateIPhone) {
++            // The exported method has no completion with which to notify JavaScript.
++            RCTLogWarn(@"[MeliOraSyntheticVideo] Video effects change rejected during external capture or transition.");
++            return;
++        }
++
++        MeliOraPhysicalFrameGate *gate = [self meliOraFrameGateForTrack:videoTrack];
++        if (gate == nil || ![videoTrack.captureController isKindOfClass:[VideoCaptureController class]]) {
++            RCTLogWarn(@"[MeliOraSyntheticVideo] Video effects change rejected: no protected camera path.");
++            return;
++        }
++
++        NSMutableArray *processors = [[NSMutableArray alloc] init];
++        for (NSString *name in names) {
++            NSObject<VideoFrameProcessorDelegate> *processor = [ProcessorProvider getProcessor:name];
++            if (processor != nil) {
++                [processors addObject:processor];
++            }
++        }
++
++        VideoEffectProcessor *effectProcessor =
++            [[VideoEffectProcessor alloc] initWithProcessors:processors frameSink:gate];
++        // The capturer's delegate is weak; retain the active processor with its track.
++        objc_setAssociatedObject(videoTrack, &MeliOraVideoEffectProcessorKey,
++                                 effectProcessor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        self.videoEffectProcessor = effectProcessor;
++        VideoCaptureController *controller = (VideoCaptureController *)videoTrack.captureController;
++        controller.capturer.delegate = effectProcessor;
++    });
+ }
+ 
+ #pragma mark - Helpers
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m
+index 93ff750..019dd7a 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m
+@@ -10,6 +10,9 @@
+ #import "WebRTCModule+RTCPeerConnection.h"
+ #import "WebRTCModule.h"
+ #import "WebRTCModuleOptions.h"
++
++// Set to 0 to restore the original WebRTC network selection in this lab build.
++#define MELIORA_EXPERIMENT_IGNORE_WIFI_ICE 1
+ 
+ @interface WebRTCModule ()
+ @end
+@@ -73,6 +76,15 @@
+                                                                            decoderFactory:decoderFactory
+                                                                               audioDevice:audioDevice];
+ 
++#if MELIORA_EXPERIMENT_IGNORE_WIFI_ICE
++        if (_peerConnectionFactory != nil) {
++            RTCPeerConnectionFactoryOptions *networkOptions = [[RTCPeerConnectionFactoryOptions alloc] init];
++            networkOptions.ignoreWiFiNetworkAdapter = YES;
++            [_peerConnectionFactory setOptions:networkOptions];
++            RCTLogInfo(@"[MeliOraICE] Requested Wi-Fi exclusion for new WebRTC peer connections");
++        }
++#endif
++
+         _peerConnections = [NSMutableDictionary new];
+         _localStreams = [NSMutableDictionary new];
+         _localTracks = [NSMutableDictionary new];
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h
+index e1f5554..0ff5548 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h
+@@ -7,6 +7,10 @@
+ 
+ #import <WebRTC/WebRTC.h>
+ 
++@class UIImage;
++
++FOUNDATION_EXPORT NSNotificationName const MeliOraExperimentalBFLVideoDidFailNotification;
++
+ static NSString *const kEventPeerConnectionSignalingStateChanged = @"peerConnectionSignalingStateChanged";
+ static NSString *const kEventPeerConnectionStateChanged = @"peerConnectionStateChanged";
+ static NSString *const kEventPeerConnectionOnRenegotiationNeeded = @"peerConnectionOnRenegotiationNeeded";
+@@ -36,4 +40,16 @@ static NSString *const kEventPeerConnectionOnTrack = @"peerConnectionOnTrack";
+ 
+ - (RTCMediaStream *)streamForReactTag:(NSString *)reactTag;
+ 
++/**
++ * Experimental native-only control used by the MeliOra synthetic-video POC.
++ * The completion block is always invoked on the main queue.
++ */
++- (void)setExperimentalSyntheticVideoEnabled:(BOOL)enabled
++                                  completion:(void (^_Nullable)(NSError *_Nullable error))completion;
++
++/** Native-only BFL input. Image submission may be called from any thread. */
++- (void)offerExperimentalBFLImage:(UIImage *)image;
++- (void)setExperimentalBFLVideoEnabled:(BOOL)enabled
++                            completion:(void (^_Nullable)(NSError *_Nullable error))completion;
++
+ @end
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.h
+index 81aead3..5c3346d 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.h
+@@ -1,13 +1,13 @@
+-#import <WebRTC/RTCVideoSource.h>
++#import <WebRTC/RTCVideoCapturer.h>
+ 
+ #import "VideoFrameProcessor.h"
+ 
+ @interface VideoEffectProcessor : NSObject<RTCVideoCapturerDelegate>
+ 
+ @property(nonatomic, strong) NSArray<NSObject<VideoFrameProcessorDelegate> *> *videoFrameProcessors;
+-@property(nonatomic, strong) RTCVideoSource *videoSource;
++@property(nonatomic, strong) id<RTCVideoCapturerDelegate> frameSink;
+ 
+ - (instancetype)initWithProcessors:(NSArray<NSObject<VideoFrameProcessorDelegate> *> *)videoFrameProcessors
+-                       videoSource:(RTCVideoSource *)videoSource;
++                         frameSink:(id<RTCVideoCapturerDelegate>)frameSink;
+ 
+ @end
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.m
+index 186e0ab..1d01987 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects/VideoEffectProcessor.m
+@@ -5,10 +5,10 @@
+ @implementation VideoEffectProcessor
+ 
+ - (instancetype)initWithProcessors:(NSArray<NSObject<VideoFrameProcessorDelegate> *> *)videoFrameProcessors
+-                       videoSource:(RTCVideoSource *)videoSource {
++                         frameSink:(id<RTCVideoCapturerDelegate>)frameSink {
+     self = [super init];
+     _videoFrameProcessors = videoFrameProcessors;
+-    _videoSource = videoSource;
++    _frameSink = frameSink;
+     return self;
+ }
+ 
+@@ -17,7 +17,7 @@
+     for (NSObject<VideoFrameProcessorDelegate> *processor in _videoFrameProcessors) {
+         processedFrame = [processor capturer:capturer didCaptureVideoFrame:processedFrame];
+     }
+-    [self.videoSource capturer:capturer didCaptureVideoFrame:processedFrame];
++    [self.frameSink capturer:capturer didCaptureVideoFrame:processedFrame];
+ }
+ 
+ @end
